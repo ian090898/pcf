@@ -7,24 +7,17 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/pcf/SMPolCtrl"
 	"github.com/free5gc/openapi/udr/DR"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/util/flowdesc"
 	"github.com/free5gc/util/metrics/sbi"
-	"github.com/free5gc/util/mongoapi"
-)
-
-const (
-	flowRuleDataColl = "policyData.ues.flowRule"
-	qosFlowDataColl  = "policyData.ues.qosFlow"
-	chargingDataColl = "policyData.ues.chargingData"
 )
 
 func (p *Processor) HandleCreateSmPolicyRequest(
@@ -34,7 +27,6 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	logger.SmPolicyLog.Infof("Handle CreateSmPolicy")
 
 	var err error
-	queryStrength := 2 // 2: case-insensitive, 3: case-sensitive
 	logger.SmPolicyLog.Tracef("Handle Create SM Policy Request")
 
 	if request.Supi == "" || request.SliceInfo == nil {
@@ -173,8 +165,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		decision.Offline = request.Offline
 	}
 
-	filter := bson.M{"ueId": ue.Supi, "snssai": util.SnssaiModelsToHex(*request.SliceInfo), "dnn": request.Dnn}
-	qosFlowInterface, err := mongoapi.RestfulAPIGetMany(qosFlowDataColl, filter, queryStrength)
+	qosFlowInterface, err := p.store.ListQosFlows(c.Request.Context(), ue.Supi, *request.SliceInfo, request.Dnn)
 	if err != nil {
 		logger.SmPolicyLog.Errorf("createSMPolicyProcedure error: %+v", err)
 	}
@@ -189,7 +180,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	}
 
 	// get flow rules from databases
-	flowRulesInterface, err := mongoapi.RestfulAPIGetMany(flowRuleDataColl, filter, queryStrength)
+	flowRulesInterface, err := p.store.ListFlowRules(c.Request.Context(), ue.Supi, *request.SliceInfo, request.Dnn)
 	if err != nil {
 		logger.SmPolicyLog.Errorf("createSMPolicyProcedure error: %+v", err)
 	}
@@ -197,17 +188,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	pcc := util.CreateDefaultPccRules(smPolicyData.PccRuleIdGenerator)
 	smPolicyData.PccRuleIdGenerator++
 
-	filterCharging := bson.M{
-		"ueId":   ue.Supi,
-		"snssai": util.SnssaiModelsToHex(*request.SliceInfo),
-		"dnn":    "",
-		"filter": "",
-	}
+	chargingKey := db.ChargingDataKey{UeID: ue.Supi, Snssai: *request.SliceInfo, Dnn: "", Filter: ""}
 
-	chargingInterface, err := mongoapi.RestfulAPIGetOne(chargingDataColl, filterCharging, queryStrength)
+	chargingInterface, err := p.lookupChargingData(c.Request.Context(), chargingKey)
 
 	if err != nil {
-		logger.SmPolicyLog.Errorf("Fail to get charging data to mongoDB err: %+v", err)
+		logger.SmPolicyLog.Errorf("Fail to get charging data in database err: %+v", err)
 		logger.SmPolicyLog.Errorf("chargingInterface %+v", chargingInterface)
 		util.SetPccRuleRelatedData(&decision, pcc, nil, nil, nil, nil)
 	} else if chargingInterface != nil {
@@ -235,12 +221,10 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 			chgData.Offline = true
 		}
 		util.SetPccRuleRelatedData(&decision, pcc, nil, nil, chgData, nil)
-
-		chargingInterface["ratingGroup"] = chgData.RatingGroup
-		logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-		if _, err = mongoapi.RestfulAPIPutOne(
-			chargingDataColl, chargingInterface, chargingInterface, queryStrength); err != nil {
-			logger.SmPolicyLog.Errorf("Fail to put charging data to mongoDB err: %+v", err)
+		logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] in database", chgData.RatingGroup, ue.Supi)
+		err = p.store.PutChargingData(c.Request.Context(), chargingKey, chgData.RatingGroup, chargingInterface)
+		if err != nil {
+			logger.SmPolicyLog.Errorf("Fail to put charging data in database err: %+v", err)
 		}
 		if ue.RatingGroupData == nil {
 			ue.RatingGroupData = make(map[string][]int32)
@@ -297,17 +281,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				},
 			}, "")
 
-			filterCharging := bson.M{
-				"ueId":   ue.Supi,
-				"snssai": util.SnssaiModelsToHex(*request.SliceInfo),
-				"dnn":    request.Dnn,
-				"filter": val,
-			}
+			chargingKey := db.ChargingDataKey{UeID: ue.Supi, Snssai: *request.SliceInfo, Dnn: request.Dnn, Filter: val}
 			var chargingInterface map[string]interface{}
-			chargingInterface, err = mongoapi.RestfulAPIGetOne(chargingDataColl, filterCharging, 2)
+			chargingInterface, err = p.lookupChargingData(c.Request.Context(), chargingKey)
 			if err != nil {
-				logger.SmPolicyLog.Errorf("Fail to get charging data to mongoDB err: %+v", err)
-			} else {
+				logger.SmPolicyLog.Errorf("Fail to get charging data in database err: %+v", err)
+			} else if chargingInterface != nil {
 				rg, err1 := p.Context().RatingGroupIdGenerator.Allocate()
 				if err1 != nil {
 					logger.SmPolicyLog.Error("rating group allocate error")
@@ -335,12 +314,10 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				if decision.ChgDecs == nil {
 					decision.ChgDecs = make(map[string]*models.Pcf_SMPolCtrl_ChargingData)
 				}
-
-				chargingInterface["ratingGroup"] = chgData.RatingGroup
-				logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-				if _, err = mongoapi.RestfulAPIPutOne(
-					chargingDataColl, chargingInterface, chargingInterface, queryStrength); err != nil {
-					logger.SmPolicyLog.Errorf("Fail to put charging data to mongoDB err: %+v", err)
+				logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] in database", chgData.RatingGroup, ue.Supi)
+				err = p.store.PutChargingData(c.Request.Context(), chargingKey, chgData.RatingGroup, chargingInterface)
+				if err != nil {
+					logger.SmPolicyLog.Errorf("Fail to put charging data in database err: %+v", err)
 				} else {
 					util.SetPccRuleRelatedData(&decision, pccRule, nil, nil, chgData, nil)
 					smPolicyData.ChargingIdGenerator++
@@ -405,15 +382,10 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				continue
 			}
 			if needsDefault {
-				filterCharging := bson.M{
-					"ueId":   ue.Supi,
-					"snssai": util.SnssaiModelsToHex(*request.SliceInfo),
-					"dnn":    "",
-					"filter": "",
-				}
-				chargingInterface, err = mongoapi.RestfulAPIGetOne(chargingDataColl, filterCharging, queryStrength)
+				chargingKey := db.ChargingDataKey{UeID: ue.Supi, Snssai: *request.SliceInfo, Dnn: "", Filter: ""}
+				chargingInterface, err = p.lookupChargingData(c.Request.Context(), chargingKey)
 				if err != nil {
-					logger.SmPolicyLog.Errorf("Fail to get charging data to mongoDB err: %+v", err)
+					logger.SmPolicyLog.Errorf("Fail to get charging data in database err: %+v", err)
 					chgData = nil
 				} else if chargingInterface != nil {
 					rg, err1 := p.Context().RatingGroupIdGenerator.Allocate()
@@ -443,12 +415,10 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 					if decision.ChgDecs == nil {
 						decision.ChgDecs = make(map[string]*models.Pcf_SMPolCtrl_ChargingData)
 					}
-
-					chargingInterface["ratingGroup"] = chgData.RatingGroup
-					logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-					if _, err = mongoapi.RestfulAPIPutOne(
-						chargingDataColl, chargingInterface, chargingInterface, queryStrength); err != nil {
-						logger.SmPolicyLog.Errorf("Fail to put charging data to mongoDB err: %+v", err)
+					logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] in database", chgData.RatingGroup, ue.Supi)
+					err = p.store.PutChargingData(c.Request.Context(), chargingKey, chgData.RatingGroup, chargingInterface)
+					if err != nil {
+						logger.SmPolicyLog.Errorf("Fail to put charging data in database err: %+v", err)
 					} else {
 						smPolicyData.ChargingIdGenerator++
 					}
@@ -574,10 +544,7 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	for _, ratingGroup := range ue.RatingGroupData[smPolicyId] {
 		pcfSelf.RatingGroupIdGenerator.FreeID(int64(ratingGroup))
 
-		filterCharging := bson.M{
-			"ratingGroup": ratingGroup,
-		}
-		err := mongoapi.RestfulAPIDeleteMany(chargingDataColl, filterCharging)
+		err := p.store.DeleteChargingDataByRatingGroup(c.Request.Context(), ratingGroup)
 		if err != nil {
 			logger.SmPolicyLog.Errorf("Fail to delete charging data, ratingGroup: %+v, err: %+v", ratingGroup, err)
 		}
