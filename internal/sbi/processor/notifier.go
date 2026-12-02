@@ -7,14 +7,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
-	"go.mongodb.org/mongo-driver/bson"
 
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/db"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/util/metrics/sbi"
-	"github.com/free5gc/util/mongoapi"
 )
 
 func (p *Processor) HandleAmfStatusChangeNotify(
@@ -111,15 +110,10 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 				return
 			}
 			if needsDefault {
-				filterCharging := bson.M{
-					"ueId":   ue.Supi,
-					"snssai": util.SnssaiModelsToHex(*trafficInfluData.Snssai),
-					"dnn":    "",
-					"filter": "",
-				}
-				chargingInterface, err := mongoapi.RestfulAPIGetOne(chargingDataColl, filterCharging, 2)
+				chargingKey := db.ChargingDataKey{UeID: ue.Supi, Snssai: *trafficInfluData.Snssai, Dnn: "", Filter: ""}
+				chargingInterface, err := p.lookupChargingData(c.Request.Context(), chargingKey)
 				if err != nil {
-					logger.SmPolicyLog.Errorf("Fail to get charging data to mongoDB err: %+v", err)
+					logger.SmPolicyLog.Errorf("Fail to get charging data in database err: %+v", err)
 					chgData = nil
 				} else if chargingInterface != nil {
 					rg, err1 := p.Context().RatingGroupIdGenerator.Allocate()
@@ -145,12 +139,10 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 						chgData.Online = false
 						chgData.Offline = true
 					}
-
-					chargingInterface["ratingGroup"] = chgData.RatingGroup
-					logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] to MongoDB", chgData.RatingGroup, ue.Supi)
-					if _, err = mongoapi.RestfulAPIPutOne(
-						chargingDataColl, chargingInterface, chargingInterface, 2); err != nil {
-						logger.SmPolicyLog.Errorf("Fail to put charging data to mongoDB err: %+v", err)
+					logger.SmPolicyLog.Tracef("put ratingGroup[%+v] for [%+v] in database", chgData.RatingGroup, ue.Supi)
+					err = p.store.PutChargingData(c.Request.Context(), chargingKey, chgData.RatingGroup, chargingInterface)
+					if err != nil {
+						logger.SmPolicyLog.Errorf("Fail to put charging data in database err: %+v", err)
 					} else {
 						smPolicy.ChargingIdGenerator++
 					}

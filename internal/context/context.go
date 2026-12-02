@@ -15,7 +15,6 @@ import (
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
-	"github.com/free5gc/util/mongoapi"
 )
 
 type PCFContext struct {
@@ -87,13 +86,6 @@ func InitPcfContext(context *PCFContext) {
 	context.NfId = config.GetNfInstanceId()
 	if configuration.PcfName != "" {
 		context.Name = configuration.PcfName
-	}
-
-	mongodb := config.Configuration.Mongodb
-	// Connect to MongoDB
-	if err := mongoapi.SetMongoDB(mongodb.Name, mongodb.Url); err != nil {
-		logger.UtilLog.Errorf("InitpcfContext err: %+v", err)
-		return
 	}
 
 	sbi := configuration.Sbi
