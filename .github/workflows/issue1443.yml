@@ -1,0 +1,123 @@
+name: Verify traffic influence for issue 1443
+on:
+  push:
+    branches: [ ci/issue1443 ]
+
+permissions:
+  contents: read
+
+jobs:
+  pcf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.2'
+      - name: Reproduce missing AnyUE before the fix
+        run: |
+          set -euo pipefail
+          file=internal/sbi/consumer/udr_service.go
+          git show 9103d58dccfdd3204c530e96b02ccb183d04cff3:"$file" > "$file"
+          if go test -v -count=1 ./internal/sbi/consumer -run '^TestBuildTrafficInfluSubAnyUE$/^no_groups$' > "$RUNNER_TEMP/before" 2>&1; then
+            echo "Unexpected pass on old PCF"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/before"
+          grep -F -- '--- FAIL: TestBuildTrafficInfluSubAnyUE/no_groups' "$RUNNER_TEMP/before"
+          git restore -- "$file"
+      - name: Build and test PCF
+        run: |
+          go build ./...
+          go test -count=1 -v -run '^TestBuildTrafficInfluSubAnyUE$' ./internal/sbi/consumer
+          go test -count=1 ./...
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.11.4
+  udr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mongo:
+        image: mongo:7.0
+        ports: ['27017:27017']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: ian090898/udr
+          ref: 1ef36d11ad2fe5d7bb509285808bfccbd6991c12
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.2'
+      - name: Build and test UDR
+        run: |
+          go build ./...
+          go test -count=1 -v -run '^Test(CheckInfluenceDataSubscription|SendInfluenceDataUpdateNotificationSUPIOnly)$' ./internal/sbi/processor
+          go test -count=1 ./...
+  ulcl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: free5gc/ci-test
+          ref: b8fa9345c43a1540b5712e89891c561d907fb009
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: free5gc/free5gc
+          ref: dfd75e53adbe00058b6193f0a7c9a029059c103f
+          path: ci/free5gc
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: free5gc/gtp5g
+          ref: a4c2bc4a9910e6e8db6d157fa9f3ea8f847df605
+          path: gtp5g
+          persist-credentials: false
+      - name: Pin the two NF revisions
+        working-directory: ci/free5gc
+        run: |
+          set -euo pipefail
+          for nf in pcf udr; do
+            git -C NFs/$nf fetch https://github.com/ian090898/$nf.git refs/heads/issue1443
+            git -C NFs/$nf checkout --detach FETCH_HEAD
+          done
+          git submodule status
+          test "$(git -C NFs/pcf rev-parse HEAD)" = "a1d8116aec00d784bc4a5c93b27247868c651a30"
+          test "$(git -C NFs/udr rev-parse HEAD)" = "1ef36d11ad2fe5d7bb509285808bfccbd6991c12"
+      - name: Enable GTP and SCTP on the ephemeral runner
+        run: |
+          set -euo pipefail
+          uname -r
+          if [ ! -e /lib/modules/$(uname -r)/build ] || ! modinfo sctp >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y linux-headers-$(uname -r) linux-modules-extra-$(uname -r)
+          fi
+          make -C gtp5g -j2
+          sudo modprobe sctp
+          sudo modprobe udp_tunnel
+          sudo insmod gtp5g/gtp5g.ko
+          lsmod | grep gtp5g
+          test -c /dev/net/tun
+      - name: Build free5GC and ULCL images
+        working-directory: ci
+        run: |
+          df -h /
+          make all-base
+          docker compose -f composes/build/docker-compose-e2e-ulcl.yaml build
+      - name: Run original offline and online ULCL TI suite
+        working-directory: ci
+        run: |
+          set -euo pipefail
+          ./ci-test-e2e-ulcl.sh --build --test TestULCLTrafficInfluence --log 2>&1 | tee "$RUNNER_TEMP/ulcl.log"
+          test "$(grep -cE '^    --- PASS: [^/]+/After_TI ' "$RUNNER_TEMP/ulcl.log")" -eq 8
+          grep -hiE 'influence.*notify|notify.*influence' log/*/e2e-ulcl/TestULCLTrafficInfluence/pcf.log | tail -20 || true
